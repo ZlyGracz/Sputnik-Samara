@@ -56,6 +56,24 @@
 - GIN-индексы `pg_trgm` для быстрого поиска по подстроке.
 - Идемпотентный seed демо-данных и автоматические миграции при старте.
 
+### Матрица доступа
+
+| Действие | Гость | `user` | `creator` | `admin` |
+|---|:---:|:---:|:---:|:---:|
+| Регистрация, вход, каталог опубликованных курсов | да | да | да | да |
+| Прохождение курсов и история своих попыток | нет | да | да | да |
+| Создание курсов, вопросов и загрузка медиа | нет | нет | да | да |
+| Редактирование, публикация и удаление курсов | нет | нет | только свои | любые |
+| Просмотр правильных ответов и статистики курса | нет | нет | только свои | любые |
+| Список пользователей, смена ролей, блокировка | нет | нет | нет | да |
+
+**Изоляция данных:**
+
+- Пользователь видит только свои попытки; чужая попытка возвращает `404` даже для администратора.
+- Черновик курса виден только автору и администратору, остальным — `404`.
+- Правильный вариант ответа не отправляется студенту до ответа на конкретный вопрос.
+- Смена роли и блокировка (`is_active = false`) применяются сразу, без перелогина.
+
 ---
 
 ## Стек
@@ -117,8 +135,9 @@ docker compose up --build
 | Swagger UI | http://localhost:8080/docs |
 | ReDoc | http://localhost:8080/redoc |
 | OpenAPI JSON | http://localhost:8080/openapi.json |
+| Healthcheck | http://localhost:8080/api/health |
 | API напрямую | http://localhost:8000/api |
-| PostgreSQL с хоста | `localhost:5433`, база `sputnik`, пользователь `sputnik` |
+| PostgreSQL с хоста | `localhost:5433`, база `sputnik`, пользователь `sputnik`, пароль `sputnik_dev_password` |
 
 ### Остановка и сброс
 
@@ -150,6 +169,33 @@ Copy-Item .env.example .env # Windows PowerShell
 
 > Для production обязательно задайте собственные `JWT_SECRET` и `POSTGRES_PASSWORD`, отключите seed и закройте порты БД/API от внешнего мира. Подробнее — в [руководстве по развёртыванию](deployment.md#production-чек-лист).
 
+### Локальный запуск без Docker
+
+Нужны **Python 3.12+**, **Node.js 20+** и запущенный **PostgreSQL 16** (проще всего поднять только БД из Compose).
+
+```bash
+# 1. База данных
+docker compose up -d db
+
+# 2. Backend на порту 8000
+cd backend
+python -m venv .venv
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+
+export DATABASE_URL="postgresql+psycopg://sputnik:sputnik_dev_password@localhost:5433/sputnik"
+alembic upgrade head
+python -m seed.run
+uvicorn app.main:app --reload --port 8000
+
+# 3. Frontend на порту 5173 (в отдельном терминале)
+cd frontend
+npm install
+npm run dev
+```
+
+Frontend откроется на `http://localhost:5173` — этот origin заранее разрешён в `CORS_ORIGINS` на бэкенде.
+
 ---
 
 ## Демо-доступ
@@ -165,6 +211,8 @@ Copy-Item .env.example .env # Windows PowerShell
 > Это **только демонстрационные** учётные записи. Не используйте их в production и не оставляйте включённым seed на публичном стенде.
 
 Демо-курс «История России» создан от имени `creator@example.com` и уже опубликован.
+
+> Медиа демо-курса по умолчанию — сгенерированные PNG/WAV-заглушки. Чтобы подставить настоящие файлы, положите их в `backend/seed/assets/<ключ>.<png|jpg|wav|mp3|ogg>` (ключи: `cover`, `monument`, `satellite`, `bell`, `salvo`) и пересоздайте тома: `docker compose down -v && docker compose up --build`.
 
 ---
 
@@ -206,11 +254,28 @@ TOKEN=$(curl -s -X POST http://localhost:8080/api/auth/login \
   | jq -r '.access_token')
 ```
 
+### Регистрация
+
+```bash
+curl -X POST http://localhost:8080/api/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"email":"student@example.com","password":"Str0ngPass!","full_name":"Иван Петров"}'
+```
+
+### Профиль текущего пользователя
+
+```bash
+curl http://localhost:8080/api/auth/me \
+  -H "Authorization: Bearer $TOKEN"
+```
+
 ### Каталог курсов
 
 ```bash
 curl http://localhost:8080/api/courses
 ```
+
+Поддерживаются параметры `search`, `limit` и `offset`.
 
 ### Начать прохождение
 
@@ -234,6 +299,86 @@ curl -X POST http://localhost:8080/api/attempts/1/answers \
 curl -X POST http://localhost:8080/api/attempts/1/finish \
   -H "Authorization: Bearer $TOKEN"
 ```
+
+### История своих попыток
+
+```bash
+curl http://localhost:8080/api/attempts/my \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+### Загрузить и получить медиафайл
+
+```bash
+# Загрузка (в ответе придут id и относительный url вида /api/media/{uuid})
+curl -X POST http://localhost:8080/api/media \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "file=@./example.jpg"
+
+# Публичное скачивание по UUID, без токена
+curl -o downloaded.jpg http://localhost:8080/api/media/<media_id>
+```
+
+### Создать курс и добавить вопрос
+
+```bash
+# Черновик курса
+curl -X POST http://localhost:8080/api/courses \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Основы Linux","description":"Команды терминала и права доступа"}'
+
+# Вопрос с четырьмя вариантами (ровно один правильный)
+curl -X POST http://localhost:8080/api/courses/2/questions \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "text": "Какая команда показывает текущую директорию?",
+    "options": [
+      {"text": "cd", "is_correct": false},
+      {"text": "pwd", "is_correct": true},
+      {"text": "ls", "is_correct": false},
+      {"text": "mkdir", "is_correct": false}
+    ]
+  }'
+
+# Публикация курса
+curl -X PATCH http://localhost:8080/api/courses/2 \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"is_published":true}'
+```
+
+### Статистика курса
+
+```bash
+# creator — свои курсы, admin — любые
+curl http://localhost:8080/api/courses/1/stats \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+### Управление пользователями
+
+```bash
+# Список пользователей с фильтром по роли
+curl "http://localhost:8080/api/users?role=user&limit=20&offset=0" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# Выдать роль creator или заблокировать аккаунт
+curl -X PATCH http://localhost:8080/api/users/3 \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"role":"creator","is_active":true}'
+```
+
+---
+
+## Медиафайлы
+
+- **Загрузка** — `POST /api/media`, роли `creator` и `admin`, файл передаётся в `multipart/form-data` под ключом `file`.
+- **Форматы и лимиты:** JPEG, PNG, WebP — до **5 МБ**; MP3, OGG, WAV — до **10 МБ**.
+- **Проверка** — по сигнатуре файла (magic bytes), а не по расширению. Неподдерживаемый тип — `415`, превышение лимита — `413`.
+- **Выдача** — `GET /api/media/{media_id}` публичная, без токена (нужна для тегов `<img>` и `<audio>`), возвращает файл с корректным `Content-Type`; ссылка в API имеет вид `/api/media/{uuid}`.
 
 ---
 
